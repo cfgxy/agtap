@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   check:
@@ -17,28 +18,38 @@ jobs:
         with:
           components: rust-src, rustfmt, clippy
 
+      - name: Resolve toolchain identity
+        id: toolchain
+        run: |
+          rustc -vV
+          echo "rustc=$(rustc -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Cache cargo artifacts
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ci-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ci-
+          key: ci-${{ runner.os }}-${{ runner.arch }}-bpf-linker-0.13.0-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('Cargo.lock', '.github/workflows/ci.yml') }}
 
       - name: Install bpf-linker
         run: |
-          if ! command -v bpf-linker &> /dev/null; then
-            cargo install bpf-linker
-          fi
+          set -euo pipefail
+          # The upstream static Linux release avoids the LLVM/glibc build dependency.
+          asset=bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/$asset" "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/$asset"
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $RUNNER_TEMP/$asset" | sha256sum --check --strict
+          mkdir -p "$HOME/.local/bin"
+          tar --zstd -xf "$RUNNER_TEMP/$asset" -C "$HOME/.local/bin"
+          "$HOME/.local/bin/bpf-linker" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy -p agtap -- -D warnings
+        run: cargo clippy --locked -p agtap -- -D warnings
 
       - name: Run tests
-        run: cargo test -p agtap -p agtap-common -p agtap-mock
+        run: cargo test --locked -p agtap -p agtap-common -p agtap-mock

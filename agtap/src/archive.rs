@@ -995,7 +995,8 @@ async fn process_job(
     };
     let prepared = match queue.prepare(current) {
         Ok(value) => value,
-        Err(_) => {
+        Err(err) => {
+            log::warn!("archive preparation failed for job={}: {err}", job.id);
             queue.mark_retry(job, retry_delay_secs);
             return;
         }
@@ -1030,12 +1031,16 @@ async fn process_job(
             )
             .await
     };
-    if uploaded.is_ok() {
-        if queue.complete(&prepared.job).is_err() {
+    match uploaded {
+        Ok(()) => {
+            if queue.complete(&prepared.job).is_err() {
+                queue.mark_retry(prepared.job, retry_delay_secs);
+            }
+        }
+        Err(err) => {
+            log::warn!("archive upload failed for job={}: {err}", prepared.job.id);
             queue.mark_retry(prepared.job, retry_delay_secs);
         }
-    } else {
-        queue.mark_retry(prepared.job, retry_delay_secs);
     }
 }
 
@@ -1054,9 +1059,20 @@ struct PreparedArchive {
 
 fn ensure_layout(job: &mut ArchiveJob) {
     if job.partition_month.is_empty() || job.partition_day.is_empty() {
-        let now = Utc::now();
-        job.partition_month = format!("{:04}{:02}", now.year(), now.month());
-        job.partition_day = format!("{:02}", now.day());
+        let partition = fs::read_to_string(&job.source_path).ok().and_then(|text| {
+            text.lines().find_map(|line| {
+                let event: Value = serde_json::from_str(line).ok()?;
+                let ts = event.get("ts")?.as_str()?;
+                let parsed = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
+                Some((parsed.year(), parsed.month(), parsed.day()))
+            })
+        });
+        let (year, month, day) = partition.unwrap_or_else(|| {
+            let now = Utc::now();
+            (now.year(), now.month(), now.day())
+        });
+        job.partition_month = format!("{year:04}{month:02}");
+        job.partition_day = format!("{day:02}");
     }
     let rotation_id = job.rotation_id.as_deref().unwrap_or(&job.id);
     let prefix = job.object_prefix.trim_matches('/');
@@ -1107,6 +1123,7 @@ fn tables_from_log(
     let mut body_paths = Vec::new();
     let mut body_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut emitted_body_ids = HashSet::new();
+    let mut missing_body_paths = HashSet::new();
 
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut event: Value = serde_json::from_str(line)
@@ -1123,21 +1140,30 @@ fn tables_from_log(
             if let Some(id) = body_ids.get(&body_path) {
                 id.clone()
             } else {
-                let bytes = fs::read(&body_path)?;
-                let detail: Value = serde_json::from_slice(&bytes)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                let id = sha256_hex(&bytes);
-                let row = serde_json::json!({
-                    "body_id": id,
-                    "request": detail.get("request_body").cloned().unwrap_or(Value::Null),
-                    "response": detail.get("response_body").cloned().unwrap_or(Value::Null),
-                });
-                if emitted_body_ids.insert(id.clone()) {
-                    append_jsonl(&mut bodies, &row)?;
+                match fs::read(&body_path) {
+                    Ok(bytes) => {
+                        let detail: Value = serde_json::from_slice(&bytes)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        let id = sha256_hex(&bytes);
+                        let row = serde_json::json!({
+                            "body_id": id,
+                            "request": detail.get("request_body").cloned().unwrap_or(Value::Null),
+                            "response": detail.get("response_body").cloned().unwrap_or(Value::Null),
+                        });
+                        if emitted_body_ids.insert(id.clone()) {
+                            append_jsonl(&mut bodies, &row)?;
+                        }
+                        body_paths.push(body_path.clone());
+                        body_ids.insert(body_path, id.clone());
+                        id
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        missing_body_paths.insert(body_path.clone());
+                        body_ids.insert(body_path, String::new());
+                        String::new()
+                    }
+                    Err(err) => return Err(err),
                 }
-                body_paths.push(body_path.clone());
-                body_ids.insert(body_path, id.clone());
-                id
             }
         } else {
             String::new()
@@ -1155,6 +1181,12 @@ fn tables_from_log(
             },
         );
         append_jsonl(&mut events, &event)?;
+    }
+    if !missing_body_paths.is_empty() {
+        log::warn!(
+            "archive rotation contains {} missing body files; archiving event metadata with null body_id",
+            missing_body_paths.len()
+        );
     }
     Ok((events, bodies, body_paths))
 }
@@ -1347,6 +1379,37 @@ mod tests {
         assert_eq!(body["request"], "hello");
         assert_eq!(body["response"], "world");
         assert!(body_path.exists());
+    }
+
+    #[test]
+    fn missing_body_does_not_block_event_archive() {
+        let dir = TempDir::new().unwrap();
+        let queue = ArchiveQueue::open(&dir.path().join("runtime")).unwrap();
+        let log = dir.path().join("events.jsonl.1");
+        fs::write(
+            &log,
+            format!(
+                "{{\"id\":\"missing\",\"ts\":\"2026-12-01T22:17:19Z\",\"body_path\":\"{}\"}}\n",
+                dir.path().join("gone.json").display()
+            ),
+        )
+        .unwrap();
+        queue
+            .enqueue_rotated_with_compression(&log, "tenant", ArchiveCompression::Zstd)
+            .unwrap();
+
+        let prepared = queue.prepare(queue.load_jobs().pop().unwrap()).unwrap();
+        let events = String::from_utf8(
+            ArchiveCompression::Zstd
+                .decompress(&prepared.events.bytes)
+                .unwrap(),
+        )
+        .unwrap();
+        let event: Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+        assert!(event["body_id"].is_null());
+        assert!(prepared.bodies.bytes.is_empty());
+        assert!(prepared.events.key.contains("m=202612/d=01"));
+        assert!(prepared.job.body_paths.is_empty());
     }
 
     #[test]
